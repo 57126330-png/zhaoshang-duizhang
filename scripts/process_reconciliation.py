@@ -20,6 +20,7 @@ def parse_args():
     parser.add_argument("--supplier-map", type=str, help="供应商合并对应表 Excel 文件路径（覆盖默认）")
     parser.add_argument("--out-dir", type=str, help="供应商拆分对账单输出文件夹路径（覆盖默认）")
     parser.add_argument("--merged-out", type=str, help="合并主表输出文件路径（覆盖默认）")
+    parser.add_argument("--summary-out", type=str, help="供应商月度汇总表输出文件路径（覆盖默认）")
     return parser.parse_args()
 
 def find_file(search_paths):
@@ -31,6 +32,10 @@ def find_file(search_paths):
 def clean_code(val):
     if pd.isnull(val):
         return ''
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and val.is_integer():
+            return str(int(val))
+        return str(val)
     s = str(val).strip()
     if s.endswith('.0') and s[:-2].isdigit():
         return s[:-2]
@@ -77,7 +82,7 @@ def sanitize_filename(name):
     return re.sub(r'[\/\\\:\*\?\"\<\>\|]', '_', str(name))
 
 def set_sheet_styles_and_widths(ws, is_summary_present=True):
-    """设置专业财务排版样式与自适应列宽"""
+    """设置明细表专业财务排版样式与自适应列宽"""
     header_fill = PatternFill(start_color='D9D9D9', end_color='D9D9D9', fill_type='solid')
     header_font = Font(name='微软雅黑', size=11, bold=True)
     data_font = Font(name='微软雅黑', size=10)
@@ -116,7 +121,7 @@ def set_sheet_styles_and_widths(ws, is_summary_present=True):
             else:
                 cell.alignment = Alignment(horizontal='left', vertical='center')
 
-    # 自适应列宽设置（最小 12，最大 50）
+    # 自适应列宽设置
     col_width_defaults = {
         1: 28,  # 供应商
         2: 20,  # 下单时间
@@ -139,6 +144,71 @@ def set_sheet_styles_and_widths(ws, is_summary_present=True):
     for col_idx in range(1, ws.max_column + 1):
         col_letter = get_column_letter(col_idx)
         ws.column_dimensions[col_letter].width = col_width_defaults.get(col_idx, 15)
+
+    ws.freeze_panes = 'A2'
+
+def set_summary_sheet_styles_and_widths(ws):
+    """设置【供应商对账汇总表】专属排版与列宽"""
+    header_fill = PatternFill(start_color='1F497D', end_color='1F497D', fill_type='solid') # 深蓝表头
+    header_font = Font(name='微软雅黑', size=11, bold=True, color='FFFFFF')
+    data_font = Font(name='微软雅黑', size=10)
+    summary_font = Font(name='微软雅黑', size=11, bold=True, color='000000')
+    
+    thin_border = Border(
+        left=Side(style='thin', color='D9D9D9'),
+        right=Side(style='thin', color='D9D9D9'),
+        top=Side(style='thin', color='D9D9D9'),
+        bottom=Side(style='thin', color='D9D9D9')
+    )
+    summary_border = Border(
+        left=Side(style='thin', color='D9D9D9'),
+        right=Side(style='thin', color='D9D9D9'),
+        top=Side(style='medium', color='000000'),
+        bottom=Side(style='double', color='000000')
+    )
+    summary_fill = PatternFill(start_color='F2F2F2', end_color='F2F2F2', fill_type='solid')
+
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+
+    data_max_row = ws.max_row - 1
+
+    for row in ws.iter_rows(min_row=2, max_row=data_max_row, min_col=1, max_col=ws.max_column):
+        for cell in row:
+            cell.font = data_font
+            cell.border = thin_border
+            if cell.column == 1: # 序号
+                cell.alignment = Alignment(horizontal='center', vertical='center')
+            elif cell.column == 2: # 供应商
+                cell.alignment = Alignment(horizontal='left', vertical='center')
+            elif cell.column in [3, 4]: # 总订单笔数, 购买数量
+                cell.number_format = '#,##0'
+                cell.alignment = Alignment(horizontal='right', vertical='center')
+            elif cell.column in [5, 6, 7]: # 结算金额, 退款金额, 退差价金额
+                cell.number_format = '#,##0.00'
+                cell.alignment = Alignment(horizontal='right', vertical='center')
+
+    # 合计行格式化
+    sum_row = ws.max_row
+    for cell in ws[sum_row]:
+        cell.font = summary_font
+        cell.border = summary_border
+        cell.fill = summary_fill
+        if cell.column in [1, 2]:
+            cell.alignment = Alignment(horizontal='center', vertical='center')
+        elif cell.column in [3, 4]:
+            cell.number_format = '#,##0'
+            cell.alignment = Alignment(horizontal='right', vertical='center')
+        elif cell.column in [5, 6, 7]:
+            cell.number_format = '#,##0.00'
+            cell.alignment = Alignment(horizontal='right', vertical='center')
+
+    # 设置列宽
+    col_widths = {1: 8, 2: 36, 3: 14, 4: 14, 5: 18, 6: 16, 7: 16}
+    for col_idx in range(1, ws.max_column + 1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = col_widths.get(col_idx, 16)
 
     ws.freeze_panes = 'A2'
 
@@ -202,6 +272,7 @@ def main():
     ])
 
     merged_out = args.merged_out or os.path.join(month_dir, '合并对账表.xlsx')
+    summary_out = args.summary_out or os.path.join(month_dir, f'【{month}】供应商对账汇总表.xlsx')
     out_dir = args.out_dir or os.path.join(month_dir, '供应商对账单')
 
     # ---------------------------------------------------------
@@ -254,7 +325,7 @@ def main():
         '收货地址': df_mall.apply(combine_address, axis=1)
     })
 
-    # 有赞字段映射：子订单号优先取货品网店子订单号；商品编号必须严格取 SKU 级别的 网店规格编码/条码
+    # 有赞字段映射：子订单号优先取货品网店子订单号；商品编号严格取 SKU 级的 网店规格编码/条码
     yz_suborder = df_yz['货品网店子订单号'].fillna(df_yz['订单编号']).apply(clean_code)
     yz_sku = df_yz['网店规格编码'].fillna(df_yz['条码']).fillna(df_yz['货品编号']).apply(clean_code)
     yz_qty = pd.to_numeric(df_yz['数量'], errors='coerce').fillna(0)
@@ -379,9 +450,45 @@ def main():
     print(f"  - 保存月度合并主表成功: {merged_out}")
 
     # ---------------------------------------------------------
-    # STAGE 5: 批量按供应商拆分导出（含自适应列宽与底部合计行）
+    # STAGE 5: 生成【月度供应商对账汇总表】（按供应商聚合全局总账）
     # ---------------------------------------------------------
-    print("\n[Stage 5] 批量按供应商拆分导出...")
+    print("\n[Stage 5] 生成【月度供应商对账汇总表】...")
+    
+    supp_summary = df_merged.groupby('供应商', as_index=False).agg(
+        总订单笔数=('子订单编号', 'count'),
+        购买数量=('购买数量', 'sum'),
+        结算金额=('结算金额', 'sum'),
+        退款金额=('退款金额', 'sum'),
+        退差价金额=('退差价金额', 'sum')
+    ).sort_values(by='结算金额', ascending=False).reset_index(drop=True)
+
+    supp_summary.insert(0, '序号', range(1, len(supp_summary) + 1))
+    
+    # 写入汇总表 Excel
+    with pd.ExcelWriter(summary_out, engine='openpyxl') as writer:
+        supp_summary.to_excel(writer, sheet_name=f'{month}供应商汇总', index=False)
+
+    wb_sum = openpyxl.load_workbook(summary_out)
+    ws_sum = wb_sum[f'{month}供应商汇总']
+
+    # 底部添加合计行
+    sum_row_idx = ws_sum.max_row + 1
+    ws_sum.cell(row=sum_row_idx, column=1, value='合计')
+    ws_sum.cell(row=sum_row_idx, column=2, value=f'共 {len(supp_summary)} 家供应商')
+    ws_sum.cell(row=sum_row_idx, column=3, value=supp_summary['总订单笔数'].sum())
+    ws_sum.cell(row=sum_row_idx, column=4, value=supp_summary['购买数量'].sum())
+    ws_sum.cell(row=sum_row_idx, column=5, value=round(supp_summary['结算金额'].sum(), 2))
+    ws_sum.cell(row=sum_row_idx, column=6, value=round(supp_summary['退款金额'].sum(), 2))
+    ws_sum.cell(row=sum_row_idx, column=7, value=round(supp_summary['退差价金额'].sum(), 2))
+
+    set_summary_sheet_styles_and_widths(ws_sum)
+    wb_sum.save(summary_out)
+    print(f"  - 保存月度供应商汇总表成功: {summary_out}")
+
+    # ---------------------------------------------------------
+    # STAGE 6: 批量按供应商拆分导出（含自适应列宽与底部合计行）
+    # ---------------------------------------------------------
+    print("\n[Stage 6] 批量按供应商拆分导出明细对账单...")
     os.makedirs(out_dir, exist_ok=True)
 
     for old_f in glob.glob(os.path.join(out_dir, '*.xlsx')):
@@ -447,8 +554,10 @@ def main():
         generated_cnt += 1
 
     print(f"\n==========================================")
-    print(f" 处理完成! 成功导出 {generated_cnt} 份供应商对账单")
-    print(f" 目录位置: {out_dir}")
+    print(f" 流水线执行成功!")
+    print(f" 1. 合并主表: {merged_out}")
+    print(f" 2. 供应商汇总表: {summary_out}")
+    print(f" 3. 供应商拆分对账单 ({generated_cnt} 份): {out_dir}")
     print(f"==========================================")
 
 if __name__ == '__main__':
