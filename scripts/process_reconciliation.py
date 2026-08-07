@@ -7,12 +7,14 @@ import pandas as pd
 import numpy as np
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
 
 def parse_args():
     parser = argparse.ArgumentParser(description="电商招商对账与供应商拆分自动化脚本")
     parser.add_argument("--month", type=str, help="指定处理的月份（如 202606、202607）")
     parser.add_argument("--root-dir", type=str, help="项目根目录路径（默认自动检测包含 供应商合并对应表.xlsx 的目录）")
     parser.add_argument("--mall", type=str, help="商城对账表 Excel 文件路径（覆盖默认）")
+    parser.add_argument("--mall-cost", type=str, help="商城成本表 Excel 文件路径（覆盖默认）")
     parser.add_argument("--yz", type=str, help="有赞对账表 Excel 文件路径（覆盖默认）")
     parser.add_argument("--yz-cost", type=str, help="有赞成本表 Excel 文件路径（覆盖默认）")
     parser.add_argument("--supplier-map", type=str, help="供应商合并对应表 Excel 文件路径（覆盖默认）")
@@ -26,6 +28,22 @@ def find_file(search_paths):
             return p
     return None
 
+def load_excel_smart_sheet(file_path, preferred_sheets=['对账单', 'Sheet1', 'Sheet0', '0']):
+    """智能读取 Excel 工作表：优先匹配名称，若未找到则默认读取第 1 个工作表"""
+    if not file_path or not os.path.exists(file_path):
+        return None
+    try:
+        xl = pd.ExcelFile(file_path)
+        sheet_to_use = xl.sheet_names[0]
+        for pref in preferred_sheets:
+            if pref in xl.sheet_names:
+                sheet_to_use = pref
+                break
+        return pd.read_excel(file_path, sheet_name=sheet_to_use, dtype=str)
+    except Exception as e:
+        print(f"读取文件警告 [{file_path}]: {e}")
+        return None
+
 def combine_address(row, cols=['收货省份', '收货城市', '收货区域', '收货地址']):
     parts = []
     for c in cols:
@@ -36,13 +54,85 @@ def combine_address(row, cols=['收货省份', '收货城市', '收货区域', '
     return ' '.join(parts)
 
 def map_yz_status(row):
-    tag = str(row['标记']) if '标记' in row and pd.notnull(row['标记']) else ''
-    if '退款' in tag:
+    """有赞状态映射：凡标记含退款/售后、订单类型为售后退货或数量为负数，均归类为已退款"""
+    tag = str(row.get('标记', '')).strip() if pd.notnull(row.get('标记')) else ''
+    order_type = str(row.get('订单类型', '')).strip() if pd.notnull(row.get('订单类型')) else ''
+    try:
+        qty = float(row.get('数量', 0))
+    except Exception:
+        qty = 0
+    if '退款' in tag or '售后' in tag or '退货' in order_type or qty < 0:
         return '已退款'
     return '已收货'
 
 def sanitize_filename(name):
     return re.sub(r'[\/\\\:\*\?\"\<\>\|]', '_', str(name))
+
+def set_sheet_styles_and_widths(ws, is_summary_present=True):
+    """设置专业财务排版样式与自适应列宽"""
+    header_fill = PatternFill(start_color='D9D9D9', end_color='D9D9D9', fill_type='solid')
+    header_font = Font(name='微软雅黑', size=11, bold=True)
+    data_font = Font(name='微软雅黑', size=10)
+    
+    thin_border = Border(
+        left=Side(style='thin', color='D9D9D9'),
+        right=Side(style='thin', color='D9D9D9'),
+        top=Side(style='thin', color='D9D9D9'),
+        bottom=Side(style='thin', color='D9D9D9')
+    )
+
+    # 表头样式
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+    data_max_row = ws.max_row - 1 if is_summary_present else ws.max_row
+
+    # 数据行格式化
+    for row in ws.iter_rows(min_row=2, max_row=data_max_row, min_col=1, max_col=ws.max_column):
+        for cell in row:
+            cell.font = data_font
+            cell.border = thin_border
+            if cell.column in [3, 5, 16]:  # 子订单编号, 商品编号, 联系电话
+                cell.number_format = '@'
+                cell.alignment = Alignment(horizontal='center', vertical='center')
+            elif cell.column in [8, 9, 11, 13]:  # 成本价, 结算金额, 退款金额, 退差价金额
+                cell.number_format = '#,##0.00'
+                cell.alignment = Alignment(horizontal='right', vertical='center')
+            elif cell.column in [7]:  # 购买数量
+                cell.number_format = '#,##0'
+                cell.alignment = Alignment(horizontal='right', vertical='center')
+            elif cell.column in [2, 10]:  # 下单时间, 状态
+                cell.alignment = Alignment(horizontal='center', vertical='center')
+            else:
+                cell.alignment = Alignment(horizontal='left', vertical='center')
+
+    # 自适应列宽设置（最小 12，最大 50）
+    col_width_defaults = {
+        1: 28,  # 供应商
+        2: 20,  # 下单时间
+        3: 28,  # 子订单编号
+        4: 35,  # 商品名称
+        5: 22,  # 商品编号
+        6: 22,  # 规格
+        7: 12,  # 购买数量
+        8: 12,  # 成本价
+        9: 14,  # 结算金额
+        10: 12, # 状态
+        11: 12, # 退款金额
+        12: 18, # 退款原因
+        13: 14, # 退差价金额
+        14: 18, # 退差价原因
+        15: 14, # 联系人
+        16: 16, # 联系电话
+        17: 45  # 收货地址
+    }
+    for col_idx in range(1, ws.max_column + 1):
+        col_letter = get_column_letter(col_idx)
+        ws.column_dimensions[col_letter].width = col_width_defaults.get(col_idx, 15)
+
+    ws.freeze_panes = 'A2'
 
 def main():
     args = parse_args()
@@ -56,15 +146,13 @@ def main():
     # 确定处理月份
     month = args.month
     if not month:
-        # 如果当前工作目录名就是 6 位数字，如 202606
         current_name = os.path.basename(cwd)
         if re.match(r'^\d{6}$', current_name):
             month = current_name
         else:
-            # 在 root_dir 中搜索匹配 \d{6} 的子文件夹
             subfolders = [d for d in os.listdir(root_dir) if os.path.isdir(os.path.join(root_dir, d)) and re.match(r'^\d{6}$', d)]
             if subfolders:
-                month = sorted(subfolders)[-1] # 默认最新月份
+                month = sorted(subfolders)[-1]
             else:
                 month = "202606"
 
@@ -78,7 +166,7 @@ def main():
     print(f" 根目录: {root_dir}")
     print(f" 月份目录: {month_dir}")
 
-    # 确定各输入文件路径
+    # 查找输入文件
     supplier_map_file = args.supplier_map or find_file([
         os.path.join(root_dir, '供应商合并对应表.xlsx'),
         os.path.join(month_dir, '供应商合并对应表.xlsx')
@@ -87,6 +175,12 @@ def main():
     mall_file = args.mall or find_file([
         os.path.join(month_dir, '商城对账表.xlsx'),
         os.path.join(month_dir, f'{month}商城对账表.xlsx')
+    ])
+
+    mall_cost_file = args.mall_cost or find_file([
+        os.path.join(month_dir, '商城成本表.xlsx'),
+        os.path.join(month_dir, '商品成本表.xlsx'),
+        os.path.join(month_dir, f'{month}商城成本表.xlsx')
     ])
 
     yz_file = args.yz or find_file([
@@ -106,12 +200,16 @@ def main():
     # STAGE 1: 数据读取与预过滤（剔除内部自营业务）
     # ---------------------------------------------------------
     print("\n[Stage 1] 预过滤与数据清洗（剔除自营业务）...")
-    if not mall_file or not yz_file or not os.path.exists(mall_file) or not os.path.exists(yz_file):
-        print(f"错误: 无法锁定对应的商城/有赞对账表，匹配路径: mall={mall_file}, yz={yz_file}")
+    if not mall_file or not yz_file:
+        print(f"错误: 未找到商城或有赞对账表！(mall: {mall_file}, yz: {yz_file})")
         sys.exit(1)
 
-    df_mall_raw = pd.read_excel(mall_file, sheet_name='对账单', dtype={'子订单编号': str, '订单编号': str, '联系电话': str, '商品编号': str})
-    df_yz_raw = pd.read_excel(yz_file, sheet_name='Sheet1', dtype={'货品网店子订单号': str, '网店订单号': str, '订单编号': str, '手机': str, '网店规格编码': str, '货品编号': str, '条码': str})
+    df_mall_raw = load_excel_smart_sheet(mall_file, preferred_sheets=['对账单', 'Sheet1'])
+    df_yz_raw = load_excel_smart_sheet(yz_file, preferred_sheets=['Sheet1', 'Sheet0', '对账单'])
+
+    if df_mall_raw is None or df_yz_raw is None:
+        print("错误: 读取原始对账表失败！")
+        sys.exit(1)
 
     filter_targets = ['乐刻集市', '乐刻集市（lelepop）']
     
@@ -179,7 +277,7 @@ def main():
     # ---------------------------------------------------------
     print("\n[Stage 3] 有赞成本补齐与结算金额计算...")
     if yz_cost_file and os.path.exists(yz_cost_file):
-        df_yz_cost = pd.read_excel(yz_cost_file, sheet_name='Sheet0', dtype=str)
+        df_yz_cost = load_excel_smart_sheet(yz_cost_file, preferred_sheets=['Sheet0', 'Sheet1'])
         for col in ['规格编码', '商品编码', '规格条码', '商品条码']:
             if col in df_yz_cost.columns:
                 df_yz_cost[col+'_clean'] = df_yz_cost[col].astype(str).str.strip()
@@ -209,9 +307,10 @@ def main():
     else:
         print("  - 注意: 未找到有赞成本表，有赞成本价保留空值")
 
-    # 结算金额核心计算
+    # 结算金额核心计算（严谨财务逻辑）
     def calc_settlement(row):
-        if str(row['状态']).strip() == '已退款':
+        st = str(row['状态']).strip()
+        if st == '已退款':
             return 0.0
         qty = float(row['购买数量']) if pd.notnull(row['购买数量']) else 0.0
         cost = float(row['成本价']) if pd.notnull(row['成本价']) else 0.0
@@ -231,7 +330,7 @@ def main():
     print(f"  - 全表总结算金额: ¥ {total_settlement:,.2f}")
 
     # ---------------------------------------------------------
-    # STAGE 4: 供应商标准化（字典词典 + 智能降级规则）
+    # STAGE 4: 供应商标准化（字典词典 + 级联智能降级规则）
     # ---------------------------------------------------------
     print("\n[Stage 4] 供应商标准化归并...")
     ref_dict = {}
@@ -249,18 +348,13 @@ def main():
         if name in ref_dict:
             return ref_dict[name]
         
-        # 降级智能识别规则
-        if name.endswith('委外仓'):
-            if name == '张家港保税区星瀚运动器材（执炼）委外仓':
-                return '张家港保税区星瀚运动器材贸易有限公司'
-            return name[:-3]
-        if name.endswith('仓库-记录用'):
-            return name[:-6]
-        if name.endswith('虚拟仓'):
-            return name[:-3]
-        if name.endswith('（新）') or name.endswith('新'):
-            return re.sub(r'（新）$|新$', '', name)
-        return name
+        # 级联清洗引擎：依次剥离各类仓库后缀与新标
+        cleaned = re.sub(r'(?:（执炼）)?(?:委外仓|虚拟仓|供应商虚拟仓|-记录用|仓库)$', '', name).strip()
+        cleaned = re.sub(r'[\（\(]新[\）\)]|（新）|新$', '', cleaned).strip()
+        
+        if cleaned in ref_dict:
+            return ref_dict[cleaned]
+        return cleaned
 
     df_merged['供应商'] = df_merged['供应商'].apply(standardize_supplier)
     unique_supp_cnt = df_merged['供应商'].nunique()
@@ -270,45 +364,18 @@ def main():
     with pd.ExcelWriter(merged_out, engine='openpyxl') as writer:
         df_merged.to_excel(writer, sheet_name='合并对账单', index=False)
 
-    # 美化主表样式
     wb_m = openpyxl.load_workbook(merged_out)
     ws_m = wb_m['合并对账单']
-
-    header_fill = PatternFill(start_color='D9D9D9', end_color='D9D9D9', fill_type='solid')
-    header_font = Font(name='微软雅黑', size=11, bold=True)
-    data_font = Font(name='微软雅黑', size=10)
-    thin_border = Border(
-        left=Side(style='thin', color='D9D9D9'),
-        right=Side(style='thin', color='D9D9D9'),
-        top=Side(style='thin', color='D9D9D9'),
-        bottom=Side(style='thin', color='D9D9D9')
-    )
-
-    for cell in ws_m[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
-
-    for row in ws_m.iter_rows(min_row=2, max_row=ws_m.max_row, min_col=1, max_col=ws_m.max_column):
-        for cell in row:
-            cell.font = data_font
-            cell.border = thin_border
-            if cell.column in [3, 5, 16]:
-                cell.number_format = '@'
-            elif cell.column in [8, 9, 11, 13]:
-                cell.number_format = '#,##0.00'
-
-    ws_m.freeze_panes = 'A2'
+    set_sheet_styles_and_widths(ws_m, is_summary_present=False)
     wb_m.save(merged_out)
     print(f"  - 保存月度合并主表成功: {merged_out}")
 
     # ---------------------------------------------------------
-    # STAGE 5: 批量按供应商拆分导出（含底部加粗合计行）
+    # STAGE 5: 批量按供应商拆分导出（含自适应列宽与底部合计行）
     # ---------------------------------------------------------
     print("\n[Stage 5] 批量按供应商拆分导出...")
     os.makedirs(out_dir, exist_ok=True)
 
-    # 清空已有拆分文件
     for old_f in glob.glob(os.path.join(out_dir, '*.xlsx')):
         try:
             os.remove(old_f)
@@ -338,21 +405,6 @@ def main():
         wb_s = openpyxl.load_workbook(file_path)
         ws_s = wb_s['对账明细']
         
-        for cell in ws_s[1]:
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal='center', vertical='center')
-            
-        for r in range(2, ws_s.max_row + 1):
-            for c in range(1, ws_s.max_column + 1):
-                cell = ws_s.cell(row=r, column=c)
-                cell.font = data_font
-                cell.border = thin_border
-                if c in [3, 5, 16]:
-                    cell.number_format = '@'
-                elif c in [8, 9, 11, 13]:
-                    cell.number_format = '#,##0.00'
-                    
         # 底部添加合计行
         sum_row_idx = ws_s.max_row + 1
         ws_s.cell(row=sum_row_idx, column=1, value='合计').font = summary_font
@@ -374,10 +426,15 @@ def main():
             cell.fill = summary_fill
             if c in [9, 11, 13]:
                 cell.number_format = '#,##0.00'
+                cell.alignment = Alignment(horizontal='right', vertical='center')
             elif c == 7:
                 cell.number_format = '#,##0'
-                
-        ws_s.freeze_panes = 'A2'
+                cell.alignment = Alignment(horizontal='right', vertical='center')
+            elif c == 1:
+                cell.alignment = Alignment(horizontal='center', vertical='center')
+
+        # 应用格式与自适应列宽
+        set_sheet_styles_and_widths(ws_s, is_summary_present=True)
         wb_s.save(file_path)
         generated_cnt += 1
 
