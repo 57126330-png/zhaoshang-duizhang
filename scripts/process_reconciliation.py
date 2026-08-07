@@ -28,6 +28,14 @@ def find_file(search_paths):
             return p
     return None
 
+def clean_code(val):
+    if pd.isnull(val):
+        return ''
+    s = str(val).strip()
+    if s.endswith('.0') and s[:-2].isdigit():
+        return s[:-2]
+    return s
+
 def load_excel_smart_sheet(file_path, preferred_sheets=['对账单', 'Sheet1', 'Sheet0', '0']):
     """智能读取 Excel 工作表：优先匹配名称，若未找到则默认读取第 1 个工作表"""
     if not file_path or not os.path.exists(file_path):
@@ -230,9 +238,9 @@ def main():
     mall_merged = pd.DataFrame({
         '供应商': df_mall['供应商'].astype(str).str.strip(),
         '下单时间': df_mall['下单时间'],
-        '子订单编号': df_mall['子订单编号'],
+        '子订单编号': df_mall['子订单编号'].apply(clean_code),
         '商品名称': df_mall['商品名称'],
-        '商品编号': df_mall['商品编号'],
+        '商品编号': df_mall['商品编号'].apply(clean_code),
         '规格': df_mall['规格'],
         '购买数量': mall_qty,
         '成本价': mall_cost,
@@ -242,12 +250,13 @@ def main():
         '退差价金额': pd.to_numeric(df_mall['退差价金额'], errors='coerce').fillna(0.0),
         '退差价原因': df_mall['退差价原因'],
         '联系人': df_mall['联系人'],
-        '联系电话': df_mall['联系电话'],
+        '联系电话': df_mall['联系电话'].apply(clean_code),
         '收货地址': df_mall.apply(combine_address, axis=1)
     })
 
-    yz_suborder = df_yz['货品网店子订单号'].fillna(df_yz['订单编号'])
-    yz_sku = df_yz['网店规格编码'].fillna(df_yz['货品编号'])
+    # 有赞字段映射：子订单号优先取货品网店子订单号；商品编号必须严格取 SKU 级别的 网店规格编码/条码
+    yz_suborder = df_yz['货品网店子订单号'].fillna(df_yz['订单编号']).apply(clean_code)
+    yz_sku = df_yz['网店规格编码'].fillna(df_yz['条码']).fillna(df_yz['货品编号']).apply(clean_code)
     yz_qty = pd.to_numeric(df_yz['数量'], errors='coerce').fillna(0)
 
     yz_merged = pd.DataFrame({
@@ -265,7 +274,7 @@ def main():
         '退差价金额': 0.0,
         '退差价原因': np.nan,
         '联系人': df_yz['收货人'],
-        '联系电话': df_yz['手机'],
+        '联系电话': df_yz['手机'].apply(clean_code),
         '收货地址': df_yz['收货地址']
     })
 
@@ -273,44 +282,42 @@ def main():
     print(f"  - 两表合并完成，合计行数: {len(df_merged)}")
 
     # ---------------------------------------------------------
-    # STAGE 3: 有赞成本补齐与结算金额计算（核心规则：已退款=>0）
+    # STAGE 3: 有赞成本补齐与结算金额计算（核心规则：已退款/待发货=>0）
     # ---------------------------------------------------------
     print("\n[Stage 3] 有赞成本补齐与结算金额计算...")
     if yz_cost_file and os.path.exists(yz_cost_file):
         df_yz_cost = load_excel_smart_sheet(yz_cost_file, preferred_sheets=['Sheet0', 'Sheet1'])
         for col in ['规格编码', '商品编码', '规格条码', '商品条码']:
             if col in df_yz_cost.columns:
-                df_yz_cost[col+'_clean'] = df_yz_cost[col].astype(str).str.strip()
+                df_yz_cost[col+'_clean'] = df_yz_cost[col].apply(clean_code)
 
         cost_df = df_yz_cost.copy()
         cost_df['成本价_num'] = pd.to_numeric(cost_df['成本价（元）'], errors='coerce')
 
+        # 严格限定在 SKU 级别编码（规格编码 / 规格条码），严禁退化匹配 SPU 级别的商品编码
         cost_by_guige = cost_df[cost_df['规格编码_clean'].notnull() & (cost_df['规格编码_clean'] != '')].drop_duplicates('规格编码_clean', keep='last').set_index('规格编码_clean')['成本价_num'].to_dict()
-        cost_by_sp = cost_df[cost_df['商品编码_clean'].notnull() & (cost_df['商品编码_clean'] != '')].drop_duplicates('商品编码_clean', keep='last').set_index('商品编码_clean')['成本价_num'].to_dict()
         cost_by_tiaoma = cost_df[cost_df['规格条码_clean'].notnull() & (cost_df['规格条码_clean'] != '')].drop_duplicates('规格条码_clean', keep='last').set_index('规格条码_clean')['成本价_num'].to_dict()
 
         df_yz_clean = df_yz.copy()
-        for col in ['网店规格编码', '货品编号', '条码']:
+        for col in ['网店规格编码', '条码']:
             if col in df_yz_clean.columns:
-                df_yz_clean[col+'_clean'] = df_yz_clean[col].astype(str).str.strip()
+                df_yz_clean[col+'_clean'] = df_yz_clean[col].apply(clean_code)
 
         c1 = df_yz_clean['网店规格编码_clean'].map(cost_by_guige)
         c2 = df_yz_clean['条码_clean'].map(cost_by_guige)
-        c3 = df_yz_clean['货品编号_clean'].map(cost_by_guige)
+        c3 = df_yz_clean['网店规格编码_clean'].map(cost_by_tiaoma)
         c4 = df_yz_clean['条码_clean'].map(cost_by_tiaoma)
-        c5 = df_yz_clean['网店规格编码_clean'].map(cost_by_sp)
-        c6 = df_yz_clean['货品编号_clean'].map(cost_by_sp)
 
-        yz_cost_matched = c1.fillna(c2).fillna(c3).fillna(c4).fillna(c5).fillna(c6)
+        yz_cost_matched = c1.fillna(c2).fillna(c3).fillna(c4)
         df_merged.loc[len(mall_merged):, '成本价'] = yz_cost_matched.round(2).values
-        print(f"  - 有赞成本匹配完成，补齐数量: {yz_cost_matched.notnull().sum()}/{len(df_yz)}")
+        print(f"  - 有赞成本严格按 SKU 匹配完成，补齐数量: {yz_cost_matched.notnull().sum()}/{len(df_yz)}")
     else:
         print("  - 注意: 未找到有赞成本表，有赞成本价保留空值")
 
-    # 结算金额核心计算（严谨财务逻辑）
+    # 结算金额核心计算（财务严谨逻辑：已退款 或 待发货 强制归零 ¥0.00）
     def calc_settlement(row):
         st = str(row['状态']).strip()
-        if st == '已退款':
+        if st in ['已退款', '待发货']:
             return 0.0
         qty = float(row['购买数量']) if pd.notnull(row['购买数量']) else 0.0
         cost = float(row['成本价']) if pd.notnull(row['成本价']) else 0.0
@@ -325,8 +332,9 @@ def main():
     df_merged = df_merged[cols]
 
     refund_cnt = (df_merged['状态'] == '已退款').sum()
+    unshipped_cnt = (df_merged['状态'] == '待发货').sum()
     total_settlement = df_merged['结算金额'].sum()
-    print(f"  - 结算金额计算完成 (已退款行数: {refund_cnt}, 均为 ¥0.00)")
+    print(f"  - 结算金额计算完成 (已退款行数: {refund_cnt}, 待发货行数: {unshipped_cnt}, 结算金额均为 ¥0.00)")
     print(f"  - 全表总结算金额: ¥ {total_settlement:,.2f}")
 
     # ---------------------------------------------------------
